@@ -115,15 +115,10 @@ try {
 
   const props = () => run<string>(`document.querySelector('.props-inspector')?.textContent||''`);
 
-  const capture = async () => {
-    await h.until(
-      () => run(`document.querySelector('[aria-label="Capture"]')?.disabled===false`),
-      'Capture never became available',
-    );
-
+  const waitForCapture = async (trigger: () => Promise<unknown>) => {
     const before = await run(`document.querySelector('.footer-count')?.textContent`);
 
-    await click('Capture');
+    await trigger();
     await h.until(
       () =>
         run(
@@ -132,6 +127,19 @@ try {
       'Capture did not finish',
       30000,
     );
+  };
+
+  // Once the panel is open, a navigation schedules its own capture. Let it
+  // finish before a manual capture or it can cancel the next page pick.
+  const navigate = (url: string) =>
+    opened ? waitForCapture(() => h.navigate(url)) : h.navigate(url);
+
+  const capture = async () => {
+    await h.until(
+      () => run(`document.querySelector('[aria-label="Capture"]')?.disabled===false`),
+      'Capture never became available',
+    );
+    await waitForCapture(() => click('Capture'));
 
     const error = await run(`document.querySelector('[role="alert"]')?.textContent||null`);
 
@@ -189,7 +197,7 @@ try {
     const started = Date.now();
 
     try {
-      await h.navigate(item.url!);
+      await navigate(item.url!);
 
       const selector =
         item.kind === 'editor'
@@ -288,22 +296,11 @@ try {
         if (item.kind === 'router') {
           // Measuring renders reloaded the app with a commit hook. The remaining
           // checks run, as before, against a page that has none.
-          const reconnected = await run(`document.querySelector('.footer-count').textContent`);
-
-          await h.navigate(item.url!);
+          await navigate(item.url!);
           await h.until(
             () => h.page(`Boolean(document.querySelector('[data-check="counter"]'))`),
             'Application did not reload',
             60000,
-          );
-          // Let the panel's own reconnecting capture finish: a capture cancels the picker.
-          await h.until(
-            () =>
-              run(
-                `document.querySelector('.footer-count')?.textContent!==${JSON.stringify(reconnected)}`,
-              ),
-            'The panel did not reconnect',
-            30000,
           );
           await capture();
         }
