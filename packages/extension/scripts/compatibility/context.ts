@@ -80,6 +80,24 @@ export async function checkContextReaders(
   const before = await h.panel(`document.querySelector('.footer-count').textContent`);
 
   await click('Reload page to measure renders');
+  // A pending capture can advance the footer while the old document is still
+  // unloading. Wait for the hook and a capture in the new document first.
+  await h.until(
+    () =>
+      h
+        .page(
+          `window.__REACT_DEVTOOLS_GLOBAL_HOOK__?.renderers.size>0&&window.__REACT_ANATOMY_INSPECTOR_V1__?.rootHandles.length>0`,
+        )
+        .catch((error) => {
+          if (String(error).includes('Execution context was destroyed')) {
+            return false;
+          }
+
+          throw error;
+        }),
+    'The panel did not capture the reloaded app with the commit hook',
+    30000,
+  );
   await h.until(
     () =>
       h.panel(
@@ -87,10 +105,6 @@ export async function checkContextReaders(
       ),
     'The panel did not reconnect after the reload',
     30000,
-  );
-  await h.until(
-    () => h.page(`window.__REACT_DEVTOOLS_GLOBAL_HOOK__?.renderers.size>0`),
-    'React did not find the commit hook',
   );
   await pickIssue();
   await h.until(async () => (await readers()).length === 1, 'Context readers did not reload');
