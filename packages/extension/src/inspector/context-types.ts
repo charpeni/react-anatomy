@@ -40,7 +40,7 @@ export interface ContextOverview {
   reads: string[];
   above: string[];
   roots: number;
-  /** Changes when the page reloads: provider keys from another session mean nothing here. */
+  /** The capture's document ID. Provider keys are only valid in that document. */
   session: string;
   limited: boolean;
   recording: ContextRecording;
@@ -167,7 +167,6 @@ export interface ContextRecorder {
 export interface ContextAgentState {
   contextIds?: WeakMap<object, string>;
   contextSequence?: number;
-  contextSession?: string;
   contextValues?: {
     epoch: string;
     sequence: number;

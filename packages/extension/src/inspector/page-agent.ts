@@ -1709,7 +1709,7 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
       reads: Array.from(reads, keyOf),
       above: above.map((fiber) => keyOf(groups.get(fiber)!)),
       roots: state.rootHandles.length,
-      session: (state.contextSession ||= `${Date.now()}-${Math.random()}`),
+      session: state.document,
       limited,
       recording: recordingStatus(),
       readAt: Date.now(),

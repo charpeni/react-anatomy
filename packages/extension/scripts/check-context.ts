@@ -178,7 +178,7 @@ try {
   assert.equal(await run(`document.querySelector('.context-readers').open`), false);
   await page.waitForTimeout(300);
   assert.equal(
-    await page.evaluate(() => window.__REACT_ANATOMY_INSPECTOR_V1__!.contextSession),
+    await page.evaluate(() => window.__REACT_ANATOMY_INSPECTOR_V1__!.contextSequence),
     undefined,
     'Contexts were scanned before the section was opened',
   );
@@ -188,6 +188,16 @@ try {
     'The provider this component reads was not offered first',
   );
   await h.until(async () => (await readers()).length === 3, 'ThemeContext readers did not load');
+
+  const sessionId = () =>
+    page.evaluate<string>(`(${pageAgent.toString()})({action:'contexts'}).session`);
+  const firstSession = await sessionId();
+
+  assert.equal(
+    firstSession,
+    await page.evaluate(() => window.__REACT_ANATOMY_INSPECTOR_V1__!.document),
+    'The context overview should reuse the document ID',
+  );
 
   const theme = 'ThemeContext · in ThemeBoundary · root 1 · 3 readers';
 
@@ -325,6 +335,7 @@ try {
     'The section closed while the user was following readers',
   );
   await h.until(async () => (await readers()).length === 3, 'Readers did not reload');
+  assert.notEqual(await sessionId(), firstSession, 'The context session survived the reload');
   assert.equal((await evidence())?.kind, 'dependencies', 'A sample survived the reload');
 
   const start = await calls();

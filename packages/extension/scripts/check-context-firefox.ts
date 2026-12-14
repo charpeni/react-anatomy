@@ -53,7 +53,7 @@ try {
   await select(run, 'ThemedHeading');
   assert.equal(await run(`document.querySelector('.context-readers').open`), false);
   assert.equal(
-    await h.page(`window.__REACT_ANATOMY_INSPECTOR_V1__.contextSession===undefined`),
+    await h.page(`window.__REACT_ANATOMY_INSPECTOR_V1__.contextSequence===undefined`),
     true,
     'Contexts were scanned before the section was opened',
   );
