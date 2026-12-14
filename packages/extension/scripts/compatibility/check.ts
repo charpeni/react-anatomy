@@ -10,6 +10,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { launchBrowser } from './browser.ts';
 import { startApps, startNext } from './servers.ts';
+import { checkContextReaders } from './context.ts';
 
 let browser = 'chrome';
 let live = false;
@@ -114,15 +115,10 @@ try {
 
   const props = () => run<string>(`document.querySelector('.props-inspector')?.textContent||''`);
 
-  const capture = async () => {
-    await h.until(
-      () => run(`document.querySelector('[aria-label="Capture"]')?.disabled===false`),
-      'Capture never became available',
-    );
-
+  const waitForCapture = async (trigger: () => Promise<unknown>) => {
     const before = await run(`document.querySelector('.footer-count')?.textContent`);
 
-    await click('Capture');
+    await trigger();
     await h.until(
       () =>
         run(
@@ -131,6 +127,19 @@ try {
       'Capture did not finish',
       30000,
     );
+  };
+
+  // Once the panel is open, a navigation schedules its own capture. Let it
+  // finish before a manual capture or it can cancel the next page pick.
+  const navigate = (url: string) =>
+    opened ? waitForCapture(() => h.navigate(url)) : h.navigate(url);
+
+  const capture = async () => {
+    await h.until(
+      () => run(`document.querySelector('[aria-label="Capture"]')?.disabled===false`),
+      'Capture never became available',
+    );
+    await waitForCapture(() => click('Capture'));
 
     const error = await run(`document.querySelector('[role="alert"]')?.textContent||null`);
 
@@ -188,7 +197,7 @@ try {
     const started = Date.now();
 
     try {
-      await h.navigate(item.url!);
+      await navigate(item.url!);
 
       const selector =
         item.kind === 'editor'
@@ -279,6 +288,24 @@ try {
 
       if (['router', 'next'].includes(item.kind)) {
         await pick('[data-check="issue"] > h2');
+
+        const contextChecks = await checkContextReaders(h, item, click, () =>
+          pick('[data-check="issue"] > h2'),
+        );
+
+        if (item.kind === 'router') {
+          // Measuring renders reloaded the app with a commit hook. The remaining
+          // checks run, as before, against a page that has none.
+          await navigate(item.url!);
+          await h.until(
+            () => h.page(`Boolean(document.querySelector('[data-check="counter"]'))`),
+            'Application did not reload',
+            60000,
+          );
+          await capture();
+        }
+
+        await pick('[data-check="issue"] > h2');
         await h.until(
           async () => (await props()).includes('issue: Object'),
           'Issue component props not selected',
@@ -367,6 +394,7 @@ try {
           'portal ownership',
           'follow changes',
           'client routing',
+          ...contextChecks,
         ];
       } else {
         const pickSelector = item.kind === 'editor' ? '.excalidraw button' : item.selector;
