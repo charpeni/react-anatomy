@@ -55,7 +55,7 @@ for (const [name, title, body] of [
 ]) {
   await writeFile(
     `${outdir}/${name}.html`,
-    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="./fonts.css"><link rel="stylesheet" href="./${name}.css"><link rel="stylesheet" href="./guide-target.css"></head><body>${body}<script src="./${name}.js"></script></body></html>`,
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="./fonts.css"><link rel="stylesheet" href="./${name}.css"><link rel="stylesheet" href="/interactive/guide-target.css"></head><body>${body}<script src="./${name}.js"></script></body></html>`,
   );
 }
 

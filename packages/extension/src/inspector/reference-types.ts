@@ -10,8 +10,8 @@ export interface ReferenceRequest {
   symbol?: boolean;
   /** Search this component's subtree, plus the ancestors of the instance. */
   scopeId?: string;
-  /** Returned by an earlier search. Rejects IDs that belong to a previous document. */
-  epoch?: string;
+  /** The capture that supplied the instance ID also identifies its document. */
+  document?: string;
   maxComponents?: number;
 }
 
@@ -27,7 +27,7 @@ export interface ReferenceMatch {
   pathTruncated: boolean;
   /** A gap is an ancestor without the reference, below one that has it. */
   relation: 'source' | 'ancestor' | 'descendant' | 'other' | 'gap';
-  /** Above the searched subtree. */
+  /** Outside the focused subtree. */
   outside: boolean;
 }
 
@@ -47,7 +47,6 @@ export interface ReferenceCoverage {
 }
 
 export interface ReferenceSearch {
-  epoch: string;
   observedAt: number;
   source: {
     id: string;

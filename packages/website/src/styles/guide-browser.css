@@ -2,9 +2,7 @@
   --ease-out: ease-out;
   margin: 1.2rem 0;
   color: #172735;
-  font:
-    15px/1.4 system-ui,
-    sans-serif;
+  font: 15px/1.4 var(--font-sans);
 }
 .guide-example [hidden]:not(.demo-frame) {
   display: none !important;

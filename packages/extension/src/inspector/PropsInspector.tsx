@@ -268,12 +268,14 @@ function newImage(expanded: Set<string>): ImageProps {
 
 export function PropsInspector({
   componentId,
+  documentId,
   capturedAt,
   call,
   image,
   onImage,
 }: {
   componentId: string;
+  documentId?: string;
   capturedAt: number;
   call: PageCall;
   /** This component's choices for exported images, whether or not it is included now. */
@@ -485,7 +487,13 @@ export function PropsInspector({
             hidden={hidden}
             stale={stale}
             onHide={hide}
-            action={(entry) => <FindReferenceButton componentId={componentId} entry={entry} />}
+            action={(entry) => (
+              <FindReferenceButton
+                componentId={componentId}
+                documentId={documentId}
+                entry={entry}
+              />
+            )}
           />
         ) : (
           <span className={'property-value ' + inspection.root.type}>

@@ -3,6 +3,7 @@ import type { ReferenceMatch, ReferenceSearch } from './reference-types.ts';
 import { useEffect, useSyncExternalStore } from 'react';
 
 export interface ReferenceTarget {
+  document: string;
   id: string;
   name: string;
   symbol: boolean;
@@ -13,7 +14,6 @@ interface ReferenceState {
   wholePage: boolean;
   /** Counts explicit searches, so repeating one reads the page again. */
   run: number;
-  epoch: string | null;
   /** The inputs of the observation held in `result` or `error`. */
   observed: string | null;
   result: ReferenceSearch | null;
@@ -27,7 +27,6 @@ let state: ReferenceState = {
   target: null,
   wholePage: false,
   run: 0,
-  epoch: null,
   observed: null,
   result: null,
   error: null,
@@ -53,7 +52,6 @@ export function findSameReference(target: ReferenceTarget) {
     target,
     wholePage: false,
     run: state.run + 1,
-    epoch: null,
     observed: null,
     result: null,
     error: null,
@@ -65,7 +63,7 @@ export function repeatReferenceSearch(wholePage = state.wholePage) {
 }
 
 export function closeReferenceSearch() {
-  update({ target: null, epoch: null, observed: null, result: null, error: null });
+  update({ target: null, observed: null, result: null, error: null });
 }
 
 export function useReferenceTarget() {
@@ -74,10 +72,17 @@ export function useReferenceTarget() {
 
 // Each capture pairs the search with the snapshot on screen: the instance IDs
 // in a result are only offered while they describe the tree the user can see.
-export function useReferenceSearch(call: PageCall, capturedAt: number, scopeId: string | null) {
+export function useReferenceSearch(
+  call: PageCall,
+  capturedAt: number,
+  scopeId: string | null,
+  documentId?: string,
+) {
   const current = useSyncExternalStore(subscribe, () => state);
   const scope = current.wholePage ? null : scopeId;
-  const wanted = current.target ? `${current.run}:${capturedAt}:${scope ?? ''}` : null;
+  const wanted = current.target
+    ? `${current.run}:${documentId}:${capturedAt}:${scope ?? ''}`
+    : null;
 
   useEffect(() => {
     const target = state.target;
@@ -96,15 +101,12 @@ export function useReferenceSearch(call: PageCall, capturedAt: number, scopeId: 
 
     call({
       action: 'same-reference',
-      id: target.id,
-      name: target.name,
-      symbol: target.symbol,
+      ...target,
       ...(scope ? { scopeId: scope } : {}),
-      ...(state.epoch ? { epoch: state.epoch } : {}),
     })
       .then((result) =>
         result?.ok
-          ? finish({ result, epoch: result.epoch })
+          ? finish({ result })
           : finish({ error: result?.message || 'Unable to search for this reference.' }),
       )
       .catch((error) => finish({ error: error instanceof Error ? error.message : String(error) }));
@@ -114,7 +116,12 @@ export function useReferenceSearch(call: PageCall, capturedAt: number, scopeId: 
     };
   }, [wanted, scope, call]);
 
-  return { ...current, loading: wanted !== null && current.observed !== wanted };
+  // Keep focused rows mounted while Follow refreshes the same search. Never
+  // expose the previous document's rows, even for the first render after navigation.
+  const sameScope = (current.result?.scope?.id ?? null) === scope;
+  const result = current.target?.document === documentId && sameScope ? current.result : null;
+
+  return { ...current, result, loading: wanted !== null && current.observed !== wanted };
 }
 
 export interface ReferenceGroup {
@@ -218,7 +225,7 @@ export function referenceNotes({ coverage }: ReferenceSearch) {
   }
 
   if (!coverage.ancestors) {
-    notes.push('Partial: some ancestors above the focused subtree could not be resolved.');
+    notes.push('Partial: some ancestors of the searched instance could not be resolved.');
   }
 
   if (coverage.accessors) {
@@ -231,7 +238,7 @@ export function referenceNotes({ coverage }: ReferenceSearch) {
 
   if (coverage.keyLimited) {
     notes.push(
-      `${count(coverage.keyLimited, 'component')} had more than 500 props; only the first 500 were compared.`,
+      `${count(coverage.keyLimited, 'component')} had more than 500 keys. The search checked the first 500 keys and the selected prop.`,
     );
   }
 

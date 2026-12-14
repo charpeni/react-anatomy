@@ -1,5 +1,5 @@
 import type { CaptureBudget, ImageProps, Snapshot } from './types.ts';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createTransport } from './transport.ts';
 import { fontFacesOnly } from './snapshot.ts';
@@ -83,6 +83,21 @@ function App() {
   const generation = useRef(0);
   const captureBudget = useRef<CaptureBudget>({});
   const captureAbort = useRef<AbortController | null>(null);
+  const focusBeforeCapture = useRef<HTMLElement | null>(null);
+
+  // The viewer is inert during capture. Restore keyboard focus only if the
+  // same control survived the refresh and the user hasn't focused another one.
+  useLayoutEffect(() => {
+    if (!busy) {
+      const previous = focusBeforeCapture.current;
+
+      focusBeforeCapture.current = null;
+
+      if (previous?.isConnected && document.activeElement === document.body) {
+        previous.focus({ preventScroll: true });
+      }
+    }
+  }, [busy]);
 
   const capture = useCallback(async (options: { limits?: CaptureBudget; quiet?: boolean } = {}) => {
     if (inFlight.current) {
@@ -90,7 +105,10 @@ function App() {
     }
 
     const startedGeneration = generation.current;
+    const focused = document.activeElement;
 
+    focusBeforeCapture.current =
+      focused instanceof HTMLElement && focused.closest('.inspector-workspace') ? focused : null;
     inFlight.current = true;
     setBusy(true);
     setError(null);

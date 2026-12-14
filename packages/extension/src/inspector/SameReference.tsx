@@ -31,23 +31,28 @@ const REFERENCE_TYPES = new Set([
 const GROUP_PAGE = 50;
 let announcedRun = 0;
 // A match outside the capture is selected once focusing has loaded it.
-let awaitingCapture: string | null = null;
+let awaitingCapture: { id: string; document: string } | null = null;
 
 export function FindReferenceButton({
   componentId,
+  documentId,
   entry,
 }: {
   componentId: string;
+  documentId?: string;
   entry: PropEntry;
 }) {
   const target = useReferenceTarget();
 
-  if (!REFERENCE_TYPES.has(entry.value.type)) {
+  if (!documentId || !REFERENCE_TYPES.has(entry.value.type)) {
     return null;
   }
 
   const active =
-    target?.id === componentId && target.name === entry.name && target.symbol === !!entry.symbol;
+    target?.document === documentId &&
+    target.id === componentId &&
+    target.name === entry.name &&
+    target.symbol === !!entry.symbol;
 
   return (
     <button
@@ -56,7 +61,12 @@ export function FindReferenceButton({
       aria-pressed={active}
       title="Find the components that received this same reference"
       onClick={() =>
-        findSameReference({ id: componentId, name: entry.name, symbol: !!entry.symbol })
+        findSameReference({
+          document: documentId,
+          id: componentId,
+          name: entry.name,
+          symbol: !!entry.symbol,
+        })
       }
     >
       <Glyph type="link" size={12} />
@@ -74,6 +84,7 @@ const BADGES: Record<ReferenceMatch['relation'], string> = {
 
 export function SameReference({
   call,
+  documentId,
   capturedAt,
   scopeId,
   selectedId,
@@ -83,6 +94,7 @@ export function SameReference({
   onHover,
 }: {
   call: PageCall;
+  documentId?: string;
   capturedAt: number;
   scopeId: string | null;
   selectedId: string;
@@ -91,7 +103,7 @@ export function SameReference({
   onFocus: (id: string) => void;
   onHover?: (id: string | null) => void;
 }) {
-  const search = useReferenceSearch(call, capturedAt, scopeId);
+  const search = useReferenceSearch(call, capturedAt, scopeId, documentId);
   const [expanded, setExpanded] = useState(new Set<number>());
   const heading = useRef<HTMLElement | null>(null);
   const { target, result, run } = search;
@@ -108,14 +120,14 @@ export function SameReference({
 
   /* oxlint-disable react-hooks/exhaustive-deps -- Applies once to the capture that follows the click. */
   useEffect(() => {
-    const id = awaitingCapture;
+    const pending = awaitingCapture;
 
     awaitingCapture = null;
 
-    if (id && captured[id]) {
-      onSelect(id);
+    if (pending && pending.document === documentId && captured[pending.id]) {
+      onSelect(pending.id);
     }
-  }, [capturedAt]);
+  }, [capturedAt, documentId]);
   /* oxlint-enable react-hooks/exhaustive-deps */
 
   if (!target) {
@@ -123,10 +135,14 @@ export function SameReference({
   }
 
   function reveal(id: string) {
+    if (search.loading || !documentId) {
+      return;
+    }
+
     if (captured[id]) {
       onSelect(id);
     } else {
-      awaitingCapture = id;
+      awaitingCapture = { id, document: documentId };
       onFocus(id);
     }
   }
@@ -138,7 +154,7 @@ export function SameReference({
     const loaded = !!captured[match.id];
     const badge = [
       BADGES[match.relation],
-      match.outside && match.relation !== 'source' ? 'above focus' : '',
+      match.outside && match.relation !== 'source' ? 'outside focus' : '',
     ]
       .filter(Boolean)
       .join(' · ');
@@ -154,6 +170,7 @@ export function SameReference({
           }
           data-reference-id={match.id}
           data-reference-relation={match.relation}
+          aria-disabled={search.loading}
           aria-current={match.id === selectedId ? 'true' : undefined}
           aria-label={[
             spoken,
@@ -164,7 +181,7 @@ export function SameReference({
             .join(', ')}
           title={`${path}\n${loaded ? 'Select this instance' : 'Outside this capture. Focus it to load it.'}`}
           onClick={() => reveal(match.id)}
-          onMouseEnter={() => loaded && onHover?.(match.id)}
+          onMouseEnter={() => !search.loading && loaded && onHover?.(match.id)}
           onMouseLeave={() => onHover?.(null)}
         >
           {label}
@@ -209,7 +226,7 @@ export function SameReference({
         </button>
       </div>
       <div className="section-body" aria-busy={search.loading}>
-        {search.loading ? (
+        {search.loading && !result ? (
           <span className="props-loading" role="status">
             Comparing references…
           </span>
@@ -287,10 +304,11 @@ export function SameReference({
             </>
           )
         )}
-        {scopeId && !search.loading && (
+        {scopeId && (
           <button
             className="props-more"
-            onClick={() => repeatReferenceSearch(!search.wholePage)}
+            aria-disabled={search.loading}
+            onClick={() => !search.loading && repeatReferenceSearch(!search.wholePage)}
             title={
               search.wholePage
                 ? 'Search the focused subtree and the ancestors of the instance'
@@ -301,7 +319,7 @@ export function SameReference({
           </button>
         )}
       </div>
-      {result && !search.loading && (
+      {result && (
         <div className="props-hint">
           Observed {new Date(result.observedAt).toLocaleTimeString()} ·{' '}
           {result.coverage.components.toLocaleString('en-US')} components in{' '}

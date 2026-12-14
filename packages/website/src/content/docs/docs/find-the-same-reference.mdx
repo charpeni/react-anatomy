@@ -52,10 +52,12 @@ In the [Orbit sample app](https://orbit.react-anatomy.com/), try the `onComplete
 
 ## Read the results
 
-The results follow tree order, with ancestors first. Repeated instances share a row that lists their keys. An ancestor with no matching prop is labeled **no matching prop**. Select an instance to see it in the tree and 3D view. If it falls outside the current capture, Anatomy focuses it first.
+On the whole page, Anatomy searches each React root in tree order. Repeated instances share a row where the first match appears. Their keys help you tell them apart. A wrapper such as `memo` and the component it wraps can appear separately because they can hold different props. Anatomy labels an ancestor **no matching prop** only after checking all of that ancestor’s props.
 
-When you focus a subtree, Anatomy searches it and the selected instance’s ancestors. **Search the whole page** includes all the React roots Anatomy found. A capture can miss a root if it hits a limit. Each new capture runs the search again.
+Select an instance to see it in the tree and 3D view. If it falls outside the current capture, Anatomy focuses it first. A focused search includes the subtree and the ancestors of the instance where you started the search, even if you select another match. **Search the whole page** includes all the React roots Anatomy found. A capture can miss a root if it hits a limit. Each new capture runs the search again.
 
 Two components can import the same object independently. A match tells you they held the same object when you searched. Equal strings, numbers, and booleans have no object identity to compare.
 
-Anatomy compares props in the inspected page and sends the matches and a short preview to the local panel. A `Date` preview includes its timestamp. Anatomy counts any getters it skips and never calls a callback. Each search checks up to 5,000 components and lists up to 200 matches. The panel tells you if it hits a limit, can’t read a component’s props, or can’t repeat a search because the component unmounted, the prop disappeared, or the page reloaded.
+Anatomy compares props in the inspected page and sends the matches and a short preview to the local panel. A `Date` preview includes its timestamp. Anatomy skips getters and never calls a callback.
+
+The search checks the first 500 keys per component and stops after 5,000 components or 200 matches. If the search stops before it reaches the starting instance, Anatomy adds that instance separately. The selected prop is always included, even beyond the first 500 keys. The panel tells you if it hits a limit, can’t read a component’s props, or can’t repeat a search because the component unmounted, the prop disappeared, or the page reloaded.

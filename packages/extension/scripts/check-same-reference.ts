@@ -1,5 +1,5 @@
 import type { ReferenceSearch } from '../src/inspector/reference-types.ts';
-import type { Result } from '../src/inspector/types.ts';
+import type { Result, Snapshot } from '../src/inspector/types.ts';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { pageAgent } from '../src/inspector/page-agent.ts';
@@ -96,7 +96,6 @@ const completeCoverage = {
 };
 const summary = (coverage: object, matches = [match('c1', 'Row', 'source')]) =>
   referenceSummary({
-    epoch: 'e1',
     observedAt: 0,
     source: { id: 'c1', name: 'Row', key: null, prop: 'onSave', type: 'function', preview: 'ƒ' },
     scope: null,
@@ -375,8 +374,8 @@ try {
   assert.deepEqual(
     focused.rows.map((row) => row.instances[0].text.replace(/c\d+$/, '')),
     [
-      'MainContent.onCompleteTaskancestor · above focusFocus to load',
-      'ProjectList.onCompleteTaskancestor · above focusFocus to load',
+      'MainContent.onCompleteTaskancestor · outside focusFocus to load',
+      'ProjectList.onCompleteTaskancestor · outside focusFocus to load',
       'ProjectCard.onCompleteTaskkey="customer-portal"searched from',
     ],
   );
@@ -513,6 +512,41 @@ try {
     '1 accessor prop skipped to avoid calling a getter.',
     'Props of 1 component could not be read.',
   ]);
+
+  // Follow temporarily makes the viewer inert. Neither capture nor the async
+  // search that follows should strand keyboard users on the document body.
+  const toolbar = pick(handler, 'Toolbar').id;
+  const countBeforeFollow = await run('document.querySelector(".footer-count").textContent');
+
+  await run(`document.querySelector('.follow-control input').click()`);
+  await run(`document.querySelector('[data-reference-id="${toolbar}"]').focus()`);
+  await page.evaluate(() => document.body.setAttribute('data-follow-test', 'changed'));
+  await h.until(
+    async () =>
+      (await run('document.querySelector(".footer-count").textContent')) !== countBeforeFollow,
+    'Follow did not recapture the page',
+  );
+  await results('Follow did not refresh the reference search');
+  assert.equal(await run('document.activeElement.dataset.referenceId'), toolbar);
+  await run(`document.querySelector('.follow-control input').click()`);
+
+  // Toolbar precedes Panel in the tree, but Form is still the source.
+  await choose(toolbar);
+  await h.until(async () => (await heading()) === 'Toolbar', 'Toolbar was not selected');
+  await click('Focus subtree');
+
+  const sibling = await results('Focusing a sibling dropped the search', (s) =>
+    s.hint.includes('Toolbar and the ancestors'),
+  );
+
+  assert.deepEqual(
+    sibling.rows.map((row) => row.instances[0].id),
+    ['Panel', 'Relay', 'Form', 'Toolbar'].map((name) => pick(handler, name).id),
+  );
+  assert.equal(sibling.summary, '3 component instances received this same reference.');
+  await click('Whole page');
+  await results('Search did not return to both roots', (s) => s.hint.includes('2 React roots'));
+
   await choose(pick(handler, 'NoOutput').id);
   await h.until(
     async () => (await heading()) === 'NoOutput',
@@ -552,7 +586,21 @@ try {
 
   // The page-side contract: bounded, JSON-safe metadata and explicit refusals.
   const form = pick(theme, 'Form').id;
-  const request = { action: 'same-reference', id: form, name: 'handler' };
+  const { document: documentId } = await call<{ document: string }>({ action: 'status' });
+  const request = { action: 'same-reference', document: documentId, id: form, name: 'handler' };
+
+  const otherRoot = await call<Result<ReferenceSearch>>({
+    ...request,
+    id: pick(theme, 'OtherRoot').id,
+    name: 'theme',
+  });
+
+  assert(otherRoot.ok);
+  assert.deepEqual(
+    otherRoot.matches.map((row) => row.name),
+    ['Panel', 'Form', 'Guarded', 'OtherRoot'],
+  );
+
   const complete = await call<Result<ReferenceSearch>>(request);
 
   assert(complete.ok);
@@ -581,7 +629,7 @@ try {
 
   assert(limited.ok);
   assert.equal(limited.coverage.limit, 'components');
-  assert.equal(limited.coverage.components, 4, 'The limit must stop the search');
+  assert.equal(limited.coverage.components, 4, 'Compare three components plus the unseen source');
   assert.equal(limited.matches.at(-1)!.relation, 'source', 'A partial search lost its source');
 
   const scoped = await call<Result<ReferenceSearch>>({ ...request, scopeId: form });
@@ -605,7 +653,7 @@ try {
     [{ ...request, name: 'missing' }, /no longer receives missing/],
     [{ ...request, id: 'c999999' }, /no longer mounted/],
     [{ ...request, scopeId: 'c999999' }, /focused component is no longer mounted/],
-    [{ ...request, epoch: 'another-document' }, /page was reloaded/],
+    [{ ...request, document: 'another-document' }, /page was reloaded/],
   ] as const) {
     const result = await call<Result<ReferenceSearch>>(refused);
 
@@ -622,7 +670,7 @@ try {
   await page.evaluate(() => window.replaceReference!());
   await page.waitForTimeout(100);
 
-  const fresh = await call<Result<ReferenceSearch>>({ ...request, epoch: complete.epoch });
+  const fresh = await call<Result<ReferenceSearch>>(request);
 
   assert(fresh.ok && fresh.matches.length === complete.matches.length);
   await page.evaluate(() => window.unmountReferenceForm!());
@@ -640,6 +688,51 @@ try {
   await h.until(async () => (await section()) === null, 'The search did not close');
   assert.equal(await page.evaluate(() => window.referenceGetterCalls || 0), 0, 'A getter ran');
   assert.equal(await page.evaluate(() => window.referenceCallbackCalls || 0), 0, 'A callback ran');
+
+  // Even a failed first search owns the original document's ID. Reloading
+  // gives a fresh Form the same ID and prop name.
+  const failed = await find('handler');
+  assert.match(failed.error!, /no longer mounted/);
+  await page.reload();
+  await page.getByText('Memo leaf').waitFor();
+
+  const afterFailure = await results('The failed search reused an ID after reload', (s) =>
+    s.error?.includes('page was reloaded'),
+  );
+
+  assert.equal(afterFailure.rows.length, 0);
+
+  await page.goto(fixture.url + '/references?limits');
+  await page.getByText('Wide props').waitFor();
+
+  const snapshot = await call<Snapshot>({ action: 'capture' });
+  const wide = snapshot.nodes.find((node) => node.name === 'WideSource');
+  assert(wide);
+  await page.evaluate(() => window.armNameGetter!());
+
+  const wideRequest = { ...request, document: snapshot.document, id: wide.id };
+  const wideSearch = await call<Result<ReferenceSearch>>(wideRequest);
+
+  assert(wideSearch.ok);
+  assert.equal(await page.evaluate(() => window.referenceGetterCalls || 0), 0);
+  assert.equal(wideSearch.coverage.keyLimited, 2);
+  assert.deepEqual(
+    wideSearch.matches.map((row) => [row.name, row.props]),
+    [
+      ['Holder', ['onSave']],
+      ['WideSource', ['handler']],
+    ],
+    'Keep the selected key and never label an incompletely searched ancestor as a gap',
+  );
+  assert.match(referenceSummary(wideSearch), /^2 component instances/);
+
+  const many = await call<Result<ReferenceSearch>>({ ...wideRequest, name: 'repeated' });
+
+  assert(many.ok);
+  assert.equal(many.coverage.limit, 'matches');
+  assert.equal(many.matches.length, 201, 'The scan stops at 200 and appends the unseen source');
+  assert.equal(many.matches.at(-1)?.id, wide.id);
+  assert.deepEqual(many.matches.at(-1)?.props, ['repeated']);
   assert.deepEqual(errors, []);
   console.log(
     'Passed: same reference across renamed props, ancestors, gaps, repeated instances, portals, outputless components and roots; selection in the tree and scene; focus scope and widening; capture refresh; navigation, unmount, limits, accessors, hostile props, primitives, and JSON-safe transport.',

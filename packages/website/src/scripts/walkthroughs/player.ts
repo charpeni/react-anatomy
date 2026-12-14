@@ -45,8 +45,10 @@ export function mountWalkthrough(root: HTMLElement, guide: Walkthrough) {
 
   async function prepare() {
     browser.replaceChildren(root.querySelector('template')!.content.cloneNode(true));
+
     const source = browser.querySelector<HTMLIFrameElement>('#anatomy-source')!;
     const panel = browser.querySelector<HTMLIFrameElement>('#anatomy-panel')!;
+
     frames = { source, panel };
     source.src = guide.source;
     await waitFor(
@@ -54,16 +56,21 @@ export function mountWalkthrough(root: HTMLElement, guide: Walkthrough) {
         source.contentWindow?.anatomyExample &&
         source.contentDocument?.querySelector(guide.readySelector),
     );
+
     panel.src = '/interactive/panel.html';
     await waitFor(() => panel.contentDocument?.querySelector('.tree-select'));
+
     const panelDoc = panel.contentDocument!;
+
     panelDoc.documentElement.setAttribute('data-guide-panel', '');
     panelDoc.addEventListener('click', (event) => {
       const action = panelDoc.querySelector('button[data-guide-target="advance"]');
+
       if (action?.contains(event.target as Node)) {
         void render(index + 1);
       }
     });
+
     browser.querySelector<HTMLElement>('.demo-loading')!.hidden = true;
     browser.querySelector<HTMLButtonElement>('[data-view="anatomy"]')!.disabled = false;
   }
@@ -72,26 +79,35 @@ export function mountWalkthrough(root: HTMLElement, guide: Walkthrough) {
     if (busy) {
       return;
     }
+
     busy = true;
     preview.hidden = true;
     player.hidden = false;
     back.disabled = true;
     next.disabled = true;
+
     const [title, explanation] = guide.steps[target];
+
     root.querySelector('.guide-count')!.textContent = `Step ${target + 1} of ${guide.steps.length}`;
     setStepText(root.querySelector('.guide-title')!, title);
     instruction.textContent = 'Opening the example…';
+
     try {
       if (!frames || restart) {
         await prepare();
       }
+
       show('anatomy');
+
       const panel = frames!.panel.contentDocument!;
       const source = frames!.source.contentDocument!;
+
       for (const doc of [panel, source]) {
         doc.querySelector('[data-guide-target]')?.removeAttribute('data-guide-target');
       }
+
       await guide.run(target, panel, source);
+
       index = target;
       failed = false;
       setStepText(instruction, explanation);

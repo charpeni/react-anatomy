@@ -104,6 +104,7 @@ export function ComponentDetails({
         <PropsInspector
           key={node.id}
           componentId={node.id}
+          documentId={documentId}
           capturedAt={capturedAt}
           call={call}
           image={image}
@@ -111,6 +112,7 @@ export function ComponentDetails({
         />
         <SameReference
           call={call}
+          documentId={documentId}
           capturedAt={capturedAt}
           scopeId={scopeId}
           selectedId={node.id}

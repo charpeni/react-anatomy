@@ -12,6 +12,7 @@ declare global {
     referenceCallbackCalls?: number;
     replaceReference?: () => void;
     unmountReferenceForm?: () => void;
+    armNameGetter?: () => void;
   }
 }
 
@@ -183,5 +184,46 @@ function OtherRoot(_props: { theme: object }) {
   return <aside>A second React root</aside>;
 }
 
-createRoot(document.getElementById('app')!).render(<ReferenceApp />);
-createRoot(document.getElementById('other-root')!).render(<OtherRoot theme={sharedTheme} />);
+function Holder({ children }: { onSave: Save; children: React.ReactNode }) {
+  return <main>{children}</main>;
+}
+
+function WideAncestor({ children }: { handler: Save; children: React.ReactNode }) {
+  return children;
+}
+
+function WideSource(_props: { handler: Save; repeated: Save }) {
+  return <div>Wide props</div>;
+}
+
+const root = createRoot(document.getElementById('app')!);
+
+if (location.search === '?limits') {
+  const padding = Object.fromEntries(Array.from({ length: 500 }, (_, i) => ['prop' + i, i]));
+  const save = makeSave();
+  const repeated = makeSave();
+
+  // Arm this only after rendering. React itself may read displayName in development.
+  window.armNameGetter = () => {
+    Object.defineProperty(WideAncestor, 'displayName', {
+      get() {
+        window.referenceGetterCalls = (window.referenceGetterCalls || 0) + 1;
+        throw new Error('Component metadata must not run application getters');
+      },
+    });
+  };
+
+  root.render(
+    <Holder onSave={save}>
+      {Array.from({ length: 200 }, (_, index) => (
+        <NoOutput key={index} onSave={repeated} />
+      ))}
+      <WideAncestor {...padding} handler={save}>
+        <WideSource {...padding} handler={save} repeated={repeated} />
+      </WideAncestor>
+    </Holder>,
+  );
+} else {
+  root.render(<ReferenceApp />);
+  createRoot(document.getElementById('other-root')!).render(<OtherRoot theme={sharedTheme} />);
+}
