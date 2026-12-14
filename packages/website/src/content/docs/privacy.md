@@ -5,7 +5,7 @@ prev: false
 next: false
 ---
 
-Last updated: November 24, 2026
+Last updated: December 14, 2026
 
 React Anatomy is a browser extension developed by [Nicolas Charpentier](https://github.com/charpeni). It inspects React pages locally in your browser. **We do not receive your captures or component props.** The extension has no accounts, analytics, advertising, or remote error reporting.
 
@@ -18,13 +18,13 @@ When you open Anatomy for a page, it reads the information needed to show that p
 - The page’s URL and title.
 - React component names, relationships, and the props you inspect.
 - Page content and layout, including text, styles, images, canvas output, and form values.
-- The context providers each component reads and, while you record renders, how often React rendered each component.
+- When you open **Context readers**, the providers each component reads, a preview of the selected provider’s value, and identifiers for comparing values between samples. During a recording, Anatomy also counts how often React renders each component.
 
 This information powers the component tree, 3D layers, props inspector, context readers, and page selection tools. Inspection can follow changes and navigation while the panel is open. The extension does not scan unrelated tabs or read your browser’s history database.
 
-Page content and props can contain personal or confidential information. Password and file inputs are cleared in the reconstructed view, but the same information may still appear in props or elsewhere on the page. Captures are not a reliably redacted version of your app.
+Page content, props, and context values can contain personal or confidential information. A provider preview can show a short string in full. Password and file inputs are cleared in the reconstructed view, but the same information may still appear in props or elsewhere on the page. Captures are not a reliably redacted version of your app.
 
-Measuring renders is optional. If you choose **Reload page to measure renders**, Anatomy reloads the inspected page and adds a small hook that receives React’s commit reports for that page load. Recording stops when you stop it or close the panel.
+Measuring renders is optional. If you choose **Reload page to measure renders**, Anatomy reloads the inspected page and adds a small hook that receives React’s commit reports for that page load. You can stop recording with **Stop recording** or by closing **Context readers**. Closing the panel ends recording within two minutes.
 
 ## Permissions
 
@@ -35,7 +35,7 @@ In DevTools, Anatomy uses the browser’s inspected-page APIs. Its toolbar entry
 
 ## Storage and your controls
 
-Captures and inspected props are held in memory during inspection. The extension does not save them to persistent extension storage, synchronize them across devices, or upload them to a service.
+Captures, inspected props, context samples, and render counts are held in memory during inspection. The extension does not save them to persistent extension storage, synchronize them across devices, or upload them to a service.
 
 Close DevTools or the Anatomy window to stop inspection, then reload the inspected page to clear any remaining inspection state. Uninstalling the extension removes its ability to inspect pages. Images you export, and any screenshots or recordings you make, remain under your control. An exported image is created locally and leaves your browser only when you paste or attach it somewhere. Check its contents before sharing it.
 

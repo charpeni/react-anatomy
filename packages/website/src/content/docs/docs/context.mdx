@@ -54,7 +54,7 @@ Readers come from the list of contexts React keeps for each component’s latest
 - With **nested providers** of the same context, components under the inner provider read its value. The outer provider links to the inner one and shows its reader count.
 - **Portals** keep their place in the React tree, so a reader inside one still belongs to the provider above it.
 - **Separate roots** do not share providers. A reader with no provider above it in its own root is listed under the context’s **default value**.
-- **Memoized components** are readers like any other and are tagged `memo`. A `<Context.Consumer>` is attributed to the component that renders it and tagged `Consumer`.
+- **Memoized components** are readers like any other and are tagged `memo`. A `<Context.Consumer>` is attributed to the component that renders it and tagged `Consumer`. Its callback can run while that component skips a render. The row counts only renders of the component itself.
 
 **Not readers** lists the other components below the provider. A change to the provider’s value does not, by itself, render them.
 
@@ -68,7 +68,7 @@ If a component reads context conditionally, it appears in the list only when its
 | **Sampled values**   | Whether the provider holds a different value than at the baseline, and which readers have read a new value since. Use **Refresh** to sample again and **Set baseline** to start over. | How many times anything rendered. Nothing about components that are not readers.                             |
 | **Measured renders** | For readers and non-readers: the number of commits in which React rendered the component while you recorded, and how many of a reader’s renders came with a new provider value.       | Why a component rendered. A render with a new value can have other causes too, such as its parent rendering. |
 
-Sampled values compare identity, the way React does. A provider that receives a new object with equal contents holds a different value.
+**Set baseline** reads the current values from the page. Sampled values compare identity, the way React does. A provider that receives a new object with equal contents holds a different value.
 
 ## Measuring renders
 
@@ -86,6 +86,6 @@ This is the same signal the React DevTools Profiler uses. Strict Mode’s extra 
 
 Each scan checks up to 50,000 Fibers in the committed tree and has a time budget of about 50 ms. It covers up to 300 providers and lists up to 300 readers. A recording stops after 10,000 commits and checks up to 20,000 Fibers per commit. For each component, Anatomy follows up to 5,000 context reads or 200 distinct contexts.
 
-When a scan stops early, the panel shows lower bounds such as “at least 3” or “≥ 2 renders.” If Anatomy stops partway through a component’s dependencies before it finds the context, it leaves that component out of both the reader and non-reader lists.
+When a scan stops early, the panel shows a lower bound such as “at least 3” for the reader count. If Anatomy stops partway through a component’s dependencies before it finds the context, it leaves that component out of both the reader and non-reader lists. Render counts have their own limits. If a recording reaches one, the panel shows lower bounds such as “≥ 2 renders.”
 
 Values stay in the inspected page. The panel receives a short preview of the provider’s value and opaque identity tokens. Nothing is uploaded.

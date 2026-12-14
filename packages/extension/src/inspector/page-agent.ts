@@ -25,6 +25,7 @@ import type {
   ContextReaders,
   ContextRecorder,
   ContextRecording,
+  ContextRenderRecord,
 } from './context-types.ts';
 
 // This function is the entire inspected-page interface. Keep its dependencies
@@ -150,10 +151,15 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
     document.addEventListener('scroll', state.invalidate, true);
   }
 
-  function fiberId(fiber: Fiber) {
-    let id =
+  function knownId(fiber: Fiber) {
+    return (
       state.fiberIds.get(fiber) ||
-      (fiber.alternate ? state.fiberIds.get(fiber.alternate) : undefined);
+      (fiber.alternate ? state.fiberIds.get(fiber.alternate) : undefined)
+    );
+  }
+
+  function fiberId(fiber: Fiber) {
+    let id = knownId(fiber);
 
     if (!id) {
       id = `c${++state.sequence}`;
@@ -414,28 +420,36 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
   // Props are read from the current committed Fiber, independently of the visual
   // snapshot. Only the selected component is retained, and branches cross the
   // extension boundary as typed, bounded descriptors rather than app objects.
-  function currentFiber(id: string) {
+  function findFiber(id: string) {
+    // Visit roots and siblings in the same order as the context overview, so
+    // a provider found within its budget is reachable within this one too.
     const stack = state.rootHandles
       .map((root) => root.current)
-      .filter((fiber): fiber is Fiber => fiber !== null);
+      .filter((fiber): fiber is Fiber => fiber !== null)
+      .reverse();
     let visited = 0;
 
     while (stack.length && visited++ < 50000) {
       const fiber = stack.pop()!;
 
-      if (
-        (state.fiberIds.get(fiber) ||
-          (fiber.alternate ? state.fiberIds.get(fiber.alternate) : undefined)) === id
-      ) {
-        return fiber;
+      if (knownId(fiber) === id) {
+        return { fiber, limited: false };
       }
 
-      for (let child = fiber.child; child; child = child.sibling) {
-        stack.push(child);
+      if (fiber.sibling) {
+        stack.push(fiber.sibling);
+      }
+
+      if (fiber.child) {
+        stack.push(fiber.child);
       }
     }
 
-    return null;
+    return { fiber: null, limited: stack.length > 0 };
+  }
+
+  function currentFiber(id: string) {
+    return findFiber(id).fiber;
   }
 
   function ownValue(object: unknown, name: PropertyKey): unknown {
@@ -1197,8 +1211,8 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
 
     // React 19 renders the context object itself. Earlier versions render a
     // Provider object that points to it.
-    const type = fiber.type as unknown as { _context?: unknown } | null;
-    const context = type && typeof type === 'object' ? (type._context ?? type) : null;
+    const type = fiber.type;
+    const context = type && typeof type === 'object' ? (typeField(type, '_context') ?? type) : null;
 
     return context && typeof context === 'object' ? context : null;
   }
@@ -1317,11 +1331,14 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
     return token;
   }
 
-  function knownId(fiber: Fiber) {
-    return (
-      state.fiberIds.get(fiber) ||
-      (fiber.alternate ? state.fiberIds.get(fiber.alternate) : undefined)
-    );
+  function nearestComponent(fiber: Fiber) {
+    for (let up = fiber.return, steps = 0; up && steps++ < 1000; up = up.return) {
+      if (componentName(up)) {
+        return up;
+      }
+    }
+
+    return null;
   }
 
   function ownerOf(fiber: Fiber | null) {
@@ -1427,9 +1444,15 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
         recorder.stop();
       }
 
-      const stack: { fiber: Fiber; scope: ProviderScope | null; mounted: boolean }[] = [
-        { fiber: current, scope: null, mounted: false },
-      ];
+      // A Consumer can run its callback while its owner bails out. Only pass
+      // down an owner's record if the owner rendered in this commit.
+      const stack: {
+        fiber: Fiber;
+        scope: ProviderScope | null;
+        mounted: boolean;
+        owner: ContextRenderRecord | null;
+      }[] = [{ fiber: current, scope: null, mounted: false, owner: null }];
+      const changedReaders = new Map<string, Set<ContextRenderRecord>>();
       let visits = 0;
 
       while (stack.length) {
@@ -1439,7 +1462,11 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
           break;
         }
 
-        const { fiber, scope: inherited, mounted } = stack.pop()!;
+        const entry = stack.pop()!;
+        const { fiber, scope: inherited, mounted } = entry;
+        const rendered = mounted || ((fiber.flags ?? fiber.effectTag ?? 0) & 1) === 1;
+        const component = [0, 1, 2, 11, 15].includes(fiber.tag);
+        let owner = component ? null : entry.owner;
         const previous = mounted ? null : fiber.alternate;
         const context = providedContext(fiber);
         let scope = inherited;
@@ -1456,10 +1483,7 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
           scope = { context, fiber, changed, parent: inherited };
         }
 
-        if (
-          [0, 1, 2, 9, 11, 15].includes(fiber.tag) &&
-          (mounted || ((fiber.flags ?? fiber.effectTag ?? 0) & 1) === 1)
-        ) {
+        if (component && rendered) {
           const id = fiberId(fiber);
           let record = recorder.renders.get(id);
 
@@ -1473,19 +1497,30 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
           } else {
             record.renders++;
             record.mounted ||= mounted;
+            owner = record;
+          }
+        }
 
-            if (!mounted && fiber.dependencies?.firstContext) {
-              const dependencies = dependenciesOf(fiber);
+        if (owner && rendered && !mounted && fiber.dependencies?.firstContext) {
+          const dependencies = dependenciesOf(fiber);
 
-              // An unfinished list may hide a read of a provider that changed.
-              recorder.limited ||= !!dependencies.truncated;
+          // An unfinished list may hide a read of a provider that changed.
+          recorder.limited ||= !!dependencies.truncated;
 
-              for (const dependency of dependencies) {
-                if (providerOf(inherited, dependency.context)?.changed) {
-                  const key = contextId(dependency.context);
+          for (const dependency of dependencies) {
+            if (providerOf(inherited, dependency.context)?.changed) {
+              const key = contextId(dependency.context);
+              let counted = changedReaders.get(key);
 
-                  record.withNewValue[key] = (record.withNewValue[key] || 0) + 1;
-                }
+              // Hooks and multiple Consumers can share the same owner.
+              if (!counted) {
+                counted = new Set();
+                changedReaders.set(key, counted);
+              }
+
+              if (!counted.has(owner)) {
+                counted.add(owner);
+                owner.withNewValue[key] = (owner.withNewValue[key] || 0) + 1;
               }
             }
           }
@@ -1493,7 +1528,7 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
 
         if (!previous || fiber.child !== previous.child) {
           for (let child = fiber.child; child; child = child.sibling) {
-            stack.push({ fiber: child, scope, mounted: mounted || !child.alternate });
+            stack.push({ fiber: child, scope, mounted: mounted || !child.alternate, owner });
           }
         }
       }
@@ -1684,13 +1719,16 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
   if (request.action === 'context-readers') {
     const key = String(request.key);
     const fallback = key.startsWith('default:');
-    const provider = fallback ? null : currentFiber(key);
+    const lookup = fallback ? null : findFiber(key);
+    const provider = lookup?.fiber ?? null;
     const context = provider ? providedContext(provider) : null;
 
     if (!fallback && !context) {
       return {
         ok: false,
-        message: 'This provider is no longer mounted. Refresh the context list.',
+        message: lookup?.limited
+          ? 'The scan reached its work limit before finding this provider. Refresh the context list.'
+          : 'This provider is no longer mounted. Refresh the context list.',
       };
     }
 
@@ -1711,7 +1749,6 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
 
     type Draft = {
       fiber: Fiber;
-      counted: Fiber;
       via: 'component' | 'consumer';
       dependency: ContextDependency;
       portal: boolean;
@@ -1725,22 +1762,12 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
     const unchecked = new Set<Fiber>();
     let limited = false;
     let visits = 0;
-    let above: Fiber | null = null;
+    const above = provider ? nearestComponent(provider) : null;
     const stack: { fiber: Fiber; shadow: Fiber | null; owner: Fiber | null; portal: boolean }[] =
       [];
 
-    if (provider) {
-      for (let fiber = provider.return, steps = 0; fiber && steps++ < 1000; fiber = fiber.return) {
-        if (componentName(fiber)) {
-          above = fiber;
-
-          break;
-        }
-      }
-
-      if (provider.child) {
-        stack.push({ fiber: provider.child, shadow: null, owner: above, portal: false });
-      }
+    if (provider?.child) {
+      stack.push({ fiber: provider.child, shadow: null, owner: above, portal: false });
     } else if (unprovidedRoot) {
       stack.push({ fiber: unprovidedRoot, shadow: null, owner: null, portal: false });
     }
@@ -1775,6 +1802,9 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
 
       if (dependency && attributed) {
         matched ||= dependency.context;
+        // A Consumer proves its owner reads this context even if the reader
+        // list is already full when we reach the Consumer.
+        others.delete(attributed);
 
         if (entry.shadow) {
           nested.get(entry.shadow)!.add(attributed);
@@ -1784,7 +1814,6 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
         } else if (!readers.has(attributed) || named) {
           readers.set(attributed, {
             fiber: attributed,
-            counted: fiber,
             via: named ? 'component' : 'consumer',
             dependency,
             portal: entry.portal,
@@ -1845,9 +1874,7 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
     const undecided = Array.from(unchecked).filter(
       (fiber) => !readers.has(fiber) && !shadowed.has(fiber),
     ).length;
-    const preview = provider
-      ? propDescriptor(value, { id: key, props: null, values: new Map(), seen: new WeakMap() })
-      : null;
+    const preview = provider ? propDescriptor(value) : null;
     const epochBefore = state.contextValues?.epoch;
     const result: ContextReaders = {
       provider: {
@@ -1875,23 +1902,15 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
                 ...(provider ? { current: Object.is(draft.dependency.memoizedValue, value) } : {}),
               }
             : {}),
-          ...measured(draft.counted),
+          ...measured(draft.fiber),
         })),
-      nested: Array.from(nested, ([fiber, below]) => ({
-        key: fiberId(fiber),
-        owner: ownerOf(
-          (() => {
-            for (let up = fiber.return, steps = 0; up && steps++ < 1000; up = up.return) {
-              if (componentName(up)) {
-                return up;
-              }
-            }
-
-            return null;
-          })(),
-        ),
-        readers: below.size,
-      })).slice(0, 50),
+      nested: Array.from(nested)
+        .slice(0, 50)
+        .map(([fiber, below]) => ({
+          key: fiberId(fiber),
+          owner: ownerOf(nearestComponent(fiber)),
+          readers: below.size,
+        })),
       bystanders: provider
         ? bystanders.slice(0, 300).map((fiber) => ({ ...describe(fiber), ...measured(fiber) }))
         : null,

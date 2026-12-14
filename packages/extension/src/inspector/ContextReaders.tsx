@@ -96,6 +96,9 @@ export function ContextReaders({
   const [baseline, setBaseline] = useState<Baseline | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [pending, setPending] = useState(false);
+  // A recording belongs to the page, even when the selected provider unmounts.
+  const [status, setStatus] = useState<ContextRecording>();
+  const stopAfterStart = useRef(false);
   // Every read is a sample, but selection changes also trigger reads. A
   // comparison is shown once the user asks for one or a value has changed.
   const [asked, setAsked] = useState(false);
@@ -113,6 +116,7 @@ export function ContextReaders({
       .then((result) => {
         if (!cancelled) {
           setOverview(result);
+          setStatus(result.recording);
           setError(null);
         }
       })
@@ -141,8 +145,9 @@ export function ContextReaders({
     providers?.[0]?.key ||
     null;
 
-  const applyReaders = useEffectEvent((result: Readers) => {
+  function applyReaders(result: Readers, resetBaseline: boolean) {
     setReaders(result);
+    setStatus(result.recording);
     setError(null);
 
     if (asking.current) {
@@ -150,10 +155,15 @@ export function ContextReaders({
       setAsked(true);
     }
 
-    if (!baseline || baseline.key !== result.provider.key || baseline.epoch !== result.epoch) {
+    if (
+      resetBaseline ||
+      !baseline ||
+      baseline.key !== result.provider.key ||
+      baseline.epoch !== result.epoch
+    ) {
       sample(result);
     }
-  });
+  }
 
   function sample(result: Readers) {
     setAsked(false);
@@ -166,7 +176,7 @@ export function ContextReaders({
     });
   }
 
-  async function read(key: string, currentGeneration: number) {
+  async function read(key: string, currentGeneration: number, resetBaseline = false) {
     try {
       const result = await call({ action: 'context-readers', key });
 
@@ -175,7 +185,7 @@ export function ContextReaders({
       }
 
       if (result.ok) {
-        applyReaders(result);
+        applyReaders(result, resetBaseline);
       } else {
         setReaders(null);
         setError(result.message);
@@ -185,6 +195,13 @@ export function ContextReaders({
         setError(error instanceof Error ? error.message : String(error));
       }
     }
+  }
+
+  async function readBaseline(key: string) {
+    // Keep a subsequent Refresh from racing the read that defines its baseline.
+    setPending(true);
+    await read(key, ++generation.current, true);
+    setPending(false);
   }
 
   const readLatest = useEffectEvent(read);
@@ -225,10 +242,22 @@ export function ContextReaders({
   async function record(command: 'start' | 'stop' | 'clear') {
     setPending(true);
 
-    try {
-      const result = await call({ action: 'context-record', command });
+    if (command === 'start') {
+      stopAfterStart.current = false;
+    }
 
-      if (!result.ok) {
+    try {
+      let result = await call({ action: 'context-record', command });
+
+      // Closing while start is in flight must stop that recording, even if
+      // the user reopens the section before the page responds.
+      if (command === 'start' && result.ok && stopAfterStart.current) {
+        result = await call({ action: 'context-record', command: 'stop' });
+      }
+
+      if (result.ok) {
+        setStatus(result.recording);
+      } else {
         setError(result.message);
       }
     } catch (error) {
@@ -246,7 +275,6 @@ export function ContextReaders({
   }
 
   const active = providers?.find((provider) => provider.key === activeKey);
-  const status: ContextRecording | undefined = readers?.recording || overview?.recording;
   const comparable =
     !!readers &&
     !!baseline &&
@@ -261,9 +289,10 @@ export function ContextReaders({
         (reader) =>
           !baseline.readers.has(reader.id) || baseline.readers.get(reader.id) !== reader.valueToken,
       ));
-  const evidence = status?.recorded ? 'measured' : compared ? 'sampled' : 'dependencies';
+  // Show commit totals from the same sample as the per-component counts.
+  const evidence = readers?.recording.recorded ? 'measured' : compared ? 'sampled' : 'dependencies';
   const sampledValues = !!readers?.readers.some((reader) => reader.valueToken !== undefined);
-  const atLeast = !!status?.limited;
+  const atLeast = !!readers?.recording.limited;
   const reads = new Set(overview?.reads);
   const optionText = (provider: ContextProviderSummary) =>
     `${provider.shadows ? '↳ ' : ''}${label(provider)} · ${
@@ -277,6 +306,11 @@ export function ContextReaders({
   // Report lower bounds when a scan skips components or context dependencies.
   const partial = !!readers && (readers.limited || !!overview?.limited);
   const lowerBound = partial || !!readers?.totals.unchecked;
+  const stopButton = (
+    <button className="standard-button" disabled={pending} onClick={() => record('stop')}>
+      Stop recording
+    </button>
+  );
 
   function row(
     item: { id: string; name: string; key: string | null; memo: boolean },
@@ -332,8 +366,11 @@ export function ContextReaders({
           setOpen(sectionOpen);
 
           // A closed section shows no counts, so it must not keep counting.
-          if (!sectionOpen && status?.active) {
-            void record('stop');
+          if (!sectionOpen) {
+            stopAfterStart.current = true;
+            if (status?.active && !pending) {
+              void record('stop');
+            }
           }
         }
       }}
@@ -356,9 +393,11 @@ export function ContextReaders({
       ) : !providers?.length ? (
         <div className="section-body">
           <p className="context-note">
-            {overview.roots
-              ? 'No context providers or readers were found in the captured React roots.'
-              : 'This capture has expired. Capture the page again to read its contexts.'}
+            {overview.limited
+              ? 'The scan reached its work limit before finding any context providers or readers.'
+              : overview.roots
+                ? 'No context providers or readers were found in the captured React roots.'
+                : 'This capture has expired. Capture the page again to read its contexts.'}
           </p>
         </div>
       ) : (
@@ -398,6 +437,7 @@ export function ContextReaders({
             <button
               className="icon-button"
               aria-label="Refresh context readers"
+              disabled={pending}
               title={
                 'Read providers and readers again' +
                 (sampledValues ? ', and sample their current values' : '')
@@ -489,7 +529,11 @@ export function ContextReaders({
                     })}
                   </ul>
                 ) : (
-                  <p className="context-note">No mounted component reads this provider.</p>
+                  <p className="context-note">
+                    {lowerBound
+                      ? 'No readers were found in the portion checked.'
+                      : 'No mounted component reads this provider.'}
+                  </p>
                 )}
                 {readers.readers.length < readers.totals.readers && (
                   <p className="context-note">
@@ -498,6 +542,7 @@ export function ContextReaders({
                 )}
                 {readers.nested.map((inner) => (
                   <p className="context-note context-nested" key={inner.key}>
+                    {lowerBound && 'At least '}
                     {plural(inner.readers, 'reader')} below read a nested {name} provider
                     {inner.owner ? ` in ${inner.owner.name}` : ''} instead.{' '}
                     <button className="context-link" onClick={() => pin(inner.key)}>
@@ -542,8 +587,8 @@ export function ContextReaders({
                   {evidence === 'measured' ? (
                     <>
                       <strong>Evidence: measured renders.</strong>{' '}
-                      {status!.active ? 'Recording' : 'Recorded'}{' '}
-                      {plural(status!.commits, 'commit')}
+                      {readers.recording.active ? 'Recording' : 'Recorded'}{' '}
+                      {plural(readers.recording.commits, 'commit')}
                       {readers.provider.valueChanges !== undefined &&
                         `, ${readers.provider.valueChanges} with a new provider value`}
                       . Counted in React’s commit hook, once per commit that rendered the component.
@@ -562,7 +607,7 @@ export function ContextReaders({
                           : 'the provider holds a different value'}
                       .{' '}
                       {sampledValues
-                        ? 'A reader with a new value rendered at least once between samples. Samples can’t count renders or tell you whether a non-reader rendered.'
+                        ? 'A new value means the component or its Consumer callback ran between samples. Samples can’t count renders or tell you whether a non-reader rendered.'
                         : 'This React version does not record the value each reader last read.'}
                     </>
                   ) : (
@@ -575,13 +620,7 @@ export function ContextReaders({
                 </p>
                 <div className="context-actions">
                   {status?.active ? (
-                    <button
-                      className="standard-button"
-                      disabled={pending}
-                      onClick={() => record('stop')}
-                    >
-                      Stop recording
-                    </button>
+                    stopButton
                   ) : status?.capability === 'ready' ? (
                     <button
                       className="standard-button"
@@ -613,7 +652,8 @@ export function ContextReaders({
                     <button
                       className="standard-button"
                       title="Compare later samples with the values read now"
-                      onClick={() => sample(readers)}
+                      disabled={pending}
+                      onClick={() => readBaseline(readers.provider.key)}
                     >
                       Set baseline
                     </button>
@@ -630,6 +670,9 @@ export function ContextReaders({
             )}
           </div>
         </>
+      )}
+      {open && !readers && status?.active && (
+        <div className="section-body context-actions">{stopButton}</div>
       )}
     </details>
   );

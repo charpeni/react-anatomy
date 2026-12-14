@@ -1,3 +1,4 @@
+import type { Fiber } from '../src/inspector/page-agent-types.ts';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { pageAgent } from '../src/inspector/page-agent.ts';
@@ -11,6 +12,84 @@ const fixture = await startFixtureServer();
 const h = await launchExtension();
 
 type Row = { id: string; name: string; tags: string[]; evidence: string; current: boolean };
+
+// Run in the page. Build only the Fiber fields used by these scans, so we
+// can move a provider across the 50,000-visit boundary without a huge DOM.
+function scanLimits(agent: typeof pageAgent) {
+  agent({ action: 'status' });
+  const state = window.__REACT_ANATOMY_INSPECTOR_V1__!;
+  const fiber = (tag: number): Fiber => ({
+    tag,
+    type: null,
+    key: null,
+    stateNode: null,
+    memoizedProps: null,
+    child: null,
+    sibling: null,
+    return: null,
+    alternate: null,
+  });
+  const root = fiber(3);
+  const provider = fiber(10);
+  let getters = 0;
+  const context = {
+    displayName: 'Theme',
+    get _context() {
+      getters++;
+      throw new Error('Inspection invoked a getter');
+    },
+  };
+
+  state.rootHandles = [{ current: root }];
+  root.child = provider;
+  provider.type = context;
+  provider.memoizedProps = { value: 'light' };
+  const dependency = { firstContext: { context, next: null } };
+  const owner = fiber(15);
+  const consumer = fiber(9);
+
+  owner.child = consumer;
+  consumer.dependencies = dependency;
+  provider.child = owner;
+
+  for (let i = 0; i < 1000; i++) {
+    const reader = fiber(0);
+
+    reader.dependencies = dependency;
+    reader.sibling = provider.child;
+    provider.child = reader;
+  }
+
+  const overview = agent({ action: 'contexts' });
+  const key = overview.providers[0].key;
+  const capped = agent({ action: 'context-readers', key });
+
+  provider.child = owner;
+  const siblings = fiber(5);
+  let last = siblings;
+
+  for (let i = 0; i < 50000; i++) {
+    last.sibling = fiber(5);
+    last = last.sibling;
+  }
+
+  provider.sibling = siblings;
+  const first = agent({ action: 'contexts' });
+  const detail = agent({ action: 'context-readers', key: first.providers[0].key });
+
+  root.child = siblings;
+  provider.sibling = null;
+  last.sibling = provider;
+  const beyond = agent({ action: 'context-readers', key });
+
+  return {
+    getters,
+    readers: overview.providers[0].readers,
+    capped: capped.ok && capped.limited && capped.totals,
+    first: first.limited && detail.ok && detail.totals.readers,
+    beyond: beyond.ok ? '' : beyond.message,
+  };
+}
 
 try {
   const page = h.context.pages()[0];
@@ -185,7 +264,13 @@ try {
     'Samples made a claim about a component that is not a reader',
   );
   assert(!/\d+ renders?/.test(await section()), 'Samples were presented as render counts');
+  // Change the value without refreshing first. Set baseline must read it now.
+  await page.locator('#toggle-theme').click();
   await click('Set baseline');
+  await h.until(
+    async () => (await evidence())?.kind === 'dependencies',
+    'Setting a new baseline did not reset the comparison',
+  );
   await click('Refresh context readers');
   await h.until(
     async () => (await readers()).every((row) => row.evidence === 'same value'),
@@ -486,6 +571,87 @@ try {
   assert.equal(direct.readers, 3);
   assert.equal(direct.unknown.ok, false);
   assert.equal(direct.root.ok, false, 'A missing root was read as another');
+
+  await page.addInitScript(installCommitHook);
+  await page.goto(fixture.url + '/context?consumers');
+  await waitForTree('ConsumerOwner');
+  await select('ConsumerOwner');
+  await h.until(
+    async () => names(await readers()).join() === 'ConsumerOwner',
+    'The Consumer callbacks did not share a reader row',
+  );
+
+  // Hold the start response until after the section closes. The page has
+  // started counting, but the panel still has the previous inactive status.
+  await run(`(()=>{
+    const api = chrome.devtools.inspectedWindow;
+    const original = api.eval;
+    api.eval = function(expression, ...args) {
+      if (expression.includes('"command":"start"')) {
+        api.eval = original;
+        return original.call(api, expression, (...response) => {
+          window.finishStart = () => args[0](...response);
+        });
+      }
+      return original.call(api, expression, ...args);
+    };
+  })()`);
+  await click('Record renders');
+  await h.until(() => run('!!window.finishStart'), 'Did not intercept recording start');
+  await run(`document.querySelector('.context-readers > summary').click()`);
+  await h.until(
+    () => run(`!document.querySelector('.context-readers .context-actions')`),
+    'Section did not close while starting a recording',
+  );
+  await run('window.finishStart()');
+  const stopped = () =>
+    page.evaluate(() => window.__REACT_ANATOMY_INSPECTOR_V1__!.contextRecorder?.active === false);
+
+  await h.until(stopped, 'A pending start kept counting after the section closed');
+  await run(`document.querySelector('.context-readers > summary').click()`);
+  await click('Record again');
+  await h.until(
+    async () => (await evidence())?.text.includes('Recording 0 commits'),
+    'Consumer recording did not start',
+  );
+  const initial = await calls();
+
+  await page.locator('#update-consumers').click();
+  await h.until(
+    async () => (await evidence())?.text.includes('Recording 1 commit'),
+    'The Consumer update was not recorded',
+  );
+  const skipped = await calls();
+
+  assert.equal(skipped.ConsumerOwner, initial.ConsumerOwner);
+  assert.equal(skipped['Consumer callback'] - initial['Consumer callback'], 2);
+  assert.equal((await readers())[0].evidence, '0 renders', 'A callback counted as an owner render');
+  await page.locator('#update-consumers').click();
+  await h.until(
+    async () => (await readers())[0]?.evidence === '1 render · 1 with a new value',
+    'Two Consumers counted more than one change for the same owner',
+  );
+  assert.equal((await calls()).ConsumerOwner - initial.ConsumerOwner, 1);
+
+  await page.locator('#show-unchecked').click();
+  await h.until(
+    async () => (await section()).includes('No readers were found in the portion checked'),
+    'An incomplete scan claimed that no mounted component reads this provider',
+  );
+  assert(!(await section()).includes('No mounted component reads this provider'));
+  await page.locator('#remove-provider').click();
+  await h.until(
+    async () => (await section()).includes('This provider is no longer mounted'),
+    'Provider removal was not detected',
+  );
+  assert((await section()).includes('Stop recording'));
+  await click('Refresh context readers');
+  await h.until(
+    async () => (await section()).includes('No context providers or readers'),
+    'Refreshing kept an unmounted provider',
+  );
+  await click('Stop recording');
+  await h.until(stopped, 'Losing the last provider stranded the recorder');
   assert.deepEqual(errors, []);
 
   // The hook the reload installs leaves room for React DevTools, which
@@ -497,6 +663,15 @@ try {
     ),
     ['function', false, true],
   );
+  const limits = await page.evaluate<ReturnType<typeof scanLimits>>(
+    `(${scanLimits.toString()})(${agent})`,
+  );
+
+  assert.equal(limits.getters, 0);
+  assert.equal(limits.readers, 1001);
+  assert.deepEqual(limits.capped, { readers: 1000, bystanders: 0, unchecked: 0 });
+  assert.equal(limits.first, 1, 'A provider found by the overview was reported as unmounted');
+  assert.match(limits.beyond, /work limit/);
   console.log(
     'Passed: opt-in scan, provider selection, three readers and one non-reader, memo, portal, alias, class, Consumer, same-name contexts, nested providers, separate roots and their defaults, navigation to the exact instance, sampled values, opt-in reload, measured renders against the fixture’s own counts, hook restoration, disposal, repeated reads, unfinished dependency lists as lower bounds, and JSON-safe transport.',
   );

@@ -215,6 +215,57 @@ function StressCases() {
   );
 }
 
+// Each callback can run independently of its memoized owner. The second
+// update changes a prop too, so the owner should get exactly one render.
+const ConsumerOwner = memo(function ConsumerOwner({ label }: { label: string }) {
+  ran('ConsumerOwner');
+
+  return (
+    <div>
+      {label}
+      {[1, 2].map((key) => (
+        <AccentContext.Consumer key={key}>
+          {(accent) => {
+            ran('Consumer callback');
+
+            return <span>{accent}</span>;
+          }}
+        </AccentContext.Consumer>
+      ))}
+    </div>
+  );
+});
+
+function ConsumerCases() {
+  const [value, setValue] = useState(0);
+  const [mode, setMode] = useState<'owner' | 'unchecked' | 'removed'>('owner');
+
+  return (
+    <main>
+      <button id="update-consumers" onClick={() => setValue(value + 1)}>
+        Update consumers
+      </button>
+      <button id="show-unchecked" onClick={() => setMode('unchecked')}>
+        Show only an unchecked reader
+      </button>
+      <button id="remove-provider" onClick={() => setMode('removed')}>
+        Remove provider
+      </button>
+      {mode !== 'removed' && (
+        <AccentContext.Provider value={String(value)}>
+          {mode === 'owner' ? (
+            <ConsumerOwner label={value < 2 ? 'Before' : 'After'} />
+          ) : (
+            <ul>
+              <ExcessReader />
+            </ul>
+          )}
+        </AccentContext.Provider>
+      )}
+    </main>
+  );
+}
+
 function ContextFixture() {
   const [tick, setTick] = useState(0);
 
@@ -251,5 +302,11 @@ document.head.appendChild(
   }),
 );
 
-createRoot(document.getElementById('app')!).render(<ContextFixture />);
-createRoot(document.getElementById('context-other-root')!).render(<DetachedReader />);
+const root = createRoot(document.getElementById('app')!);
+
+if (location.search === '?consumers') {
+  root.render(<ConsumerCases />);
+} else {
+  root.render(<ContextFixture />);
+  createRoot(document.getElementById('context-other-root')!).render(<DetachedReader />);
+}
