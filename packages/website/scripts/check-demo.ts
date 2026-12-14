@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium, type Page, type Locator } from 'playwright';
 import { browserOptions } from '../../extension/scripts/browser-options.ts';
 import { checkNotFound } from './check-not-found.ts';
+import { checkGuideWalkthroughs } from './check-guide-walkthroughs.ts';
 import { checkHero } from './check-hero.ts';
 import { checkDemoIntroduction } from './check-demo-introduction.ts';
 
@@ -108,6 +109,7 @@ async function assertPageScrollsOver(page: Page, target: Locator) {
 try {
   await checkDemoIntroduction(browser, base, shots);
   await checkHero(browser, base, shots);
+  await checkGuideWalkthroughs(browser, base, shots);
 
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
 
@@ -435,10 +437,18 @@ try {
     '/source.css': '/interactive/source.css',
     '/fonts.css': '/interactive/fonts.css',
   };
+  const orbitFailures: string[] = [];
+
   await page.context().route(orbitUrl + '**', async (route) => {
     const { pathname } = new URL(route.request().url());
     const path = orbitPaths[pathname] ?? pathname;
-    await route.fulfill({ response: await page.request.get(base + path) });
+    const response = await page.request.get(base + path);
+
+    if (!response.ok()) {
+      orbitFailures.push(pathname);
+    }
+
+    await route.fulfill({ response });
   });
   const [orbit] = await Promise.all([page.waitForEvent('popup'), orbitLink.click()]);
   try {
@@ -447,6 +457,11 @@ try {
     await orbit.locator('.project-card').first().waitFor();
     await orbit.mouse.wheel(0, 400);
     await orbit.waitForFunction(() => window.scrollY > 0);
+    assert.deepEqual(
+      orbitFailures,
+      [],
+      'Standalone Orbit assets must resolve with the production rewrites',
+    );
   } finally {
     await orbit.close();
   }
