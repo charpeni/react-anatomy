@@ -19,6 +19,7 @@ import type {
   PropValue,
   Result,
 } from './types.ts';
+import type { ReferenceCoverage, ReferenceMatch } from './reference-types.ts';
 
 // This function is the entire inspected-page interface. Keep its dependencies
 // inside the function: Chrome executes it in the page's MAIN world.
@@ -158,26 +159,57 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
     return id;
   }
 
+  // A component can inherit static metadata. Stop at an accessor instead of
+  // invoking it or reading a shadowed value farther up the prototype chain.
+  function typeField(type: unknown, key: string): unknown {
+    if (!type || (typeof type !== 'object' && typeof type !== 'function')) {
+      return undefined;
+    }
+
+    try {
+      // Bound the walk even if a proxy reports a cycle.
+      let current: object | null = type;
+
+      for (let depth = 0; current && depth < 32; depth++) {
+        const descriptor = Object.getOwnPropertyDescriptor(current, key);
+
+        if (descriptor) {
+          return 'value' in descriptor ? descriptor.value : undefined;
+        }
+
+        current = Object.getPrototypeOf(current);
+      }
+    } catch {
+      // A proxy can refuse inspection. Keep the component selectable.
+    }
+
+    return undefined;
+  }
+
   function componentName(f: Fiber) {
     if (![0, 1, 2, 11, 14, 15].includes(f.tag)) {
       return null;
     }
 
-    let type = f.type;
+    const displayName = typeField(f.type, 'displayName');
 
-    if (type && typeof type !== 'string' && type.displayName) {
-      return type.displayName;
+    if (typeof displayName === 'string' && displayName) {
+      return displayName;
     }
 
-    if (type && typeof type !== 'string' && type.render) {
-      type = type.render;
+    const render = typeField(f.type, 'render') || f.type;
+    const type = typeField(render, 'type') || render;
+
+    if (typeof type === 'function') {
+      const innerName = type === f.type ? displayName : typeField(type, 'displayName');
+      const name = typeof innerName === 'string' && innerName ? innerName : typeField(type, 'name');
+
+      if (typeof name === 'string' && name) {
+        return name;
+      }
     }
 
-    if (type && typeof type !== 'string' && type.type) {
-      type = type.type;
-    }
-
-    return typeof type === 'function' ? type.displayName || type.name || 'Anonymous' : 'Anonymous';
+    return 'Anonymous';
   }
 
   function highlight(id: string): Result {
@@ -753,6 +785,389 @@ export function pageAgent(request: PageRequest = { action: 'capture' }): PageRes
       request.offset,
       typeof request.filter === 'string' ? request.filter.slice(0, 200) : '',
     );
+  }
+
+  // Find same reference: which mounted components currently hold the selected
+  // prop's value by identity. One synchronous, bounded pass keeps the answer
+  // coherent, because React cannot commit halfway through it. Only own data
+  // properties are compared, so no getter or callback runs, and equal
+  // primitives never match. The compared values stay in the page.
+  if (request.action === 'same-reference') {
+    if (request.document !== undefined && request.document !== state.document) {
+      return {
+        ok: false,
+        message: 'The page was reloaded since this search. Select the prop and search again.',
+      };
+    }
+
+    const source = currentFiber(request.id);
+    const sourceName = source && componentName(source);
+
+    if (!source || !sourceName) {
+      return { ok: false, message: 'This component is no longer mounted. Capture the page again.' };
+    }
+
+    const prop = String(request.name).slice(0, 100);
+    let sourceKey: PropertyKey = String(request.name);
+    let target: unknown;
+
+    try {
+      const props = source.memoizedProps;
+
+      if (props === null || typeof props !== 'object') {
+        return { ok: false, message: 'This component has no props to match.' };
+      }
+
+      if (request.symbol) {
+        const symbols = Reflect.ownKeys(props).filter(
+          (candidate) => typeof candidate === 'symbol' && String(candidate) === request.name,
+        );
+
+        if (symbols.length > 1) {
+          return {
+            ok: false,
+            message: `Multiple symbol props are named ${prop}. Choose a different prop.`,
+          };
+        }
+
+        if (!symbols.length) {
+          return {
+            ok: false,
+            message: `This component no longer receives ${prop}. Refresh props.`,
+          };
+        }
+
+        sourceKey = symbols[0];
+      }
+
+      const descriptor = Object.getOwnPropertyDescriptor(props, sourceKey);
+
+      if (!descriptor) {
+        return { ok: false, message: `This component no longer receives ${prop}. Refresh props.` };
+      }
+
+      if (!('value' in descriptor)) {
+        return {
+          ok: false,
+          message: 'Accessor props are not evaluated, so they cannot be matched.',
+        };
+      }
+
+      target = descriptor.value;
+    } catch {
+      return { ok: false, message: 'This value cannot be inspected.' };
+    }
+
+    if (target === null || (typeof target !== 'object' && typeof target !== 'function')) {
+      return {
+        ok: false,
+        message: `Only objects, arrays, and functions have an identity to match. ${prop} now holds a primitive value.`,
+      };
+    }
+
+    const scope = request.scopeId ? currentFiber(request.scopeId) : null;
+
+    if (request.scopeId && !scope) {
+      return {
+        ok: false,
+        message:
+          'The focused component is no longer mounted. Return to Whole page and search again.',
+      };
+    }
+
+    const maxComponents =
+      typeof request.maxComponents === 'number' && request.maxComponents >= 1
+        ? Math.min(Math.floor(request.maxComponents), 20000)
+        : 5000;
+    const maxFibers = 50000;
+    const maxMatches = 200;
+    const maxKeys = 500;
+    const maxPropNames = 8;
+    const started = performance.now();
+    const coverage: ReferenceCoverage = {
+      components: 0,
+      accessors: 0,
+      unreadable: 0,
+      keyLimited: 0,
+      limit: null,
+      ancestors: true,
+      roots: 1,
+    };
+    const matches: ReferenceMatch[] = [];
+    let matched = 0;
+    let gaps = 0;
+    let fibers = 0;
+    let ancestorMatched = false;
+    let sourceSeen = false;
+    let nextClock = 64;
+
+    // A current Fiber's `return` can point at either side of an alternate pair.
+    // Use the chain only to recognize ancestors; read props from the current
+    // tree, walking down from the root.
+    const chain = new Set<Fiber>();
+    let top = source;
+
+    for (let fiber = source.return, steps = 0; fiber && steps++ < 1000; fiber = fiber.return) {
+      chain.add(fiber);
+
+      if (fiber.alternate) {
+        chain.add(fiber.alternate);
+      }
+
+      top = fiber;
+    }
+
+    const sourceRoot =
+      top.tag === 3 ? ((top.stateNode as FiberRoot | null)?.current ?? null) : null;
+
+    const over = () => {
+      if (!coverage.limit) {
+        coverage.limit =
+          coverage.components >= maxComponents
+            ? 'components'
+            : matched >= maxMatches
+              ? 'matches'
+              : fibers >= maxFibers
+                ? 'fibers'
+                : fibers >= nextClock && performance.now() - started > 30
+                  ? 'time'
+                  : null;
+
+        if (fibers >= nextClock) {
+          nextClock = fibers + 64;
+        }
+      }
+
+      return !!coverage.limit;
+    };
+
+    const matching = (fiber: Fiber) => {
+      const names: string[] = [];
+      const props = fiber.memoizedProps;
+      let includeSelected = fiber === source;
+      let complete = true;
+
+      coverage.components++;
+
+      if (props === null || typeof props !== 'object') {
+        return { names, complete };
+      }
+
+      try {
+        const keys = Reflect.ownKeys(props);
+
+        if (keys.length > maxKeys) {
+          coverage.keyLimited++;
+          complete = false;
+        }
+
+        for (const key of keys.slice(0, maxKeys)) {
+          if (includeSelected && key === sourceKey) {
+            // Preserve prop order so selecting an alias doesn't split a group.
+            if (names.length < maxPropNames) {
+              names.push(prop);
+              includeSelected = false;
+            }
+
+            continue;
+          }
+
+          const descriptor = Object.getOwnPropertyDescriptor(props, key);
+
+          if (!descriptor?.enumerable) {
+            continue;
+          }
+
+          if (!('value' in descriptor)) {
+            coverage.accessors++;
+            complete = false;
+          } else if (descriptor.value === target) {
+            names.push(String(key).slice(0, 100));
+          }
+        }
+      } catch {
+        coverage.unreadable++;
+        complete = false;
+      }
+
+      // We verified this key before scanning. Keep it visible even if the
+      // scan or the name preview stopped before it.
+      if (includeSelected) {
+        names.unshift(prop);
+      }
+
+      return { names, complete };
+    };
+
+    const record = (
+      fiber: Fiber,
+      name: string,
+      names: string[],
+      relation: ReferenceMatch['relation'],
+      outside: boolean,
+    ) => {
+      const path: string[] = [];
+      let pathTruncated = false;
+
+      for (let parent = fiber.return, steps = 0; parent && steps++ < 1000; parent = parent.return) {
+        const parentName = componentName(parent);
+
+        if (!parentName) {
+          continue;
+        }
+
+        if (path.length === 6) {
+          pathTruncated = true;
+          break;
+        }
+
+        path.unshift(String(parentName).slice(0, 150));
+      }
+
+      matches.push({
+        id: fiberId(fiber),
+        name: String(name).slice(0, 150),
+        key: fiber.key === null ? null : String(fiber.key).slice(0, 100),
+        props: names.slice(0, maxPropNames),
+        moreProps: Math.max(0, names.length - maxPropNames),
+        path,
+        pathTruncated,
+        relation,
+        outside,
+      });
+    };
+
+    const visit = (fiber: Fiber, inside: boolean, outside: boolean) => {
+      const name = componentName(fiber);
+
+      fibers++;
+
+      if (!name) {
+        return;
+      }
+
+      const relation =
+        fiber === source
+          ? 'source'
+          : chain.has(fiber)
+            ? 'ancestor'
+            : inside
+              ? 'descendant'
+              : 'other';
+      const { names, complete } = matching(fiber);
+
+      sourceSeen ||= fiber === source;
+
+      if (names.length) {
+        matched++;
+        ancestorMatched ||= relation === 'ancestor';
+        record(fiber, name, names, relation, outside);
+      } else if (complete && relation === 'ancestor' && ancestorMatched && gaps++ < 20) {
+        record(fiber, name, [], 'gap', outside);
+      }
+    };
+
+    const queue: { fiber: Fiber; inside: boolean }[] = [];
+
+    if (scope) {
+      // Ancestors above the focused subtree still show where the reference is
+      // held on the way down to the selected instance.
+      let fiber: Fiber | null = sourceRoot;
+
+      coverage.ancestors = !!fiber;
+
+      while (fiber && fiber !== scope && !over()) {
+        visit(fiber, false, true);
+
+        if (fiber === source) {
+          break;
+        }
+
+        let next: Fiber | null = null;
+
+        for (
+          let child: Fiber | null = fiber.child;
+          child && fibers++ < maxFibers;
+          child = child.sibling
+        ) {
+          // A sibling can be focused after selecting a match. Only follow
+          // the source's path here. The focused branch is queued separately.
+          if (child === source || chain.has(child)) {
+            next = child;
+            break;
+          }
+        }
+
+        coverage.ancestors = !!next;
+        fiber = next;
+      }
+
+      let inside = false;
+      for (let parent = scope.return; parent && !over(); parent = parent.return) {
+        fibers++;
+        if (parent === source || parent === source.alternate) {
+          inside = true;
+          break;
+        }
+      }
+      queue.push({ fiber: scope, inside });
+    } else {
+      const roots = new Set<Fiber>();
+
+      for (const handle of state.rootHandles) {
+        if (handle.current) {
+          roots.add(handle.current);
+        }
+      }
+
+      coverage.roots = roots.size;
+      queue.push(...Array.from(roots, (fiber) => ({ fiber, inside: false })).reverse());
+    }
+
+    // Depth first, in the order the component tree lists its rows.
+    while (queue.length && !over()) {
+      const { fiber, inside } = queue.pop()!;
+      const children: Fiber[] = [];
+
+      visit(fiber, inside, false);
+
+      for (let child = fiber.child; child; child = child.sibling) {
+        if (queue.length + children.length + fibers >= maxFibers) {
+          coverage.limit ||= 'fibers';
+          break;
+        }
+
+        children.push(child);
+      }
+
+      for (let index = children.length - 1; index >= 0; index--) {
+        queue.push({ fiber: children[index], inside: inside || fiber === source });
+      }
+    }
+
+    if (!sourceSeen) {
+      record(source, sourceName, matching(source).names, 'source', !!scope);
+    }
+
+    const described = propDescriptor(target);
+
+    return {
+      ok: true,
+      observedAt: Date.now(),
+      source: {
+        id: request.id,
+        name: String(sourceName).slice(0, 150),
+        key: source.key === null ? null : String(source.key).slice(0, 100),
+        prop,
+        type: described.type,
+        preview: described.preview,
+      },
+      scope: scope
+        ? { id: request.scopeId!, name: String(componentName(scope) || 'Anonymous').slice(0, 150) }
+        : null,
+      matches,
+      coverage,
+    };
   }
 
   if (request.action === 'search') {
